@@ -5,6 +5,7 @@ edition = "2024"
 
 [features]
 rand-core = ["rand_core"]
+low-quality-rng = []
 
 [dependencies]
 rand_core = {version = "0.10.1", optional = true}
@@ -15,3 +16,8 @@ criterion = "0.8.2"
 [[bench]]
 name = "throughput"
 harness = false
+
+[[bin]]
+name = "collatz_weyl_32_avx2"
+path = "src/bin/collatz_weyl_32_avx2.rs"
+required-features = ["low-quality-rng"]

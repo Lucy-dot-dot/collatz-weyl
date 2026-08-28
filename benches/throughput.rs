@@ -2,6 +2,8 @@ use criterion::{criterion_group, criterion_main, Criterion, Throughput};
 use collatz_weyl::{CollatzWeyl128, CollatzWeyl128_64, CollatzWeyl64};
 #[cfg(target_arch = "x86_64")]
 use collatz_weyl::CollatzWeylAvx2;
+#[cfg(all(target_arch = "x86_64", feature = "low-quality-rng"))]
+use collatz_weyl::CollatzWeyl32Avx2;
 
 fn bench_rng(c: &mut Criterion) {
     let mut group = c.benchmark_group("collatz_weyl");
@@ -17,6 +19,11 @@ fn bench_rng(c: &mut Criterion) {
         group.throughput(Throughput::Bytes(32));
         group.bench_function("64bit AVX2", |b| {
             let mut generator = unsafe { CollatzWeylAvx2::new(12345678901234567891) };
+            b.iter(|| unsafe { generator.next() })
+        });
+        #[cfg(all(target_arch = "x86_64", feature = "low-quality-rng"))]
+        group.bench_function("32bit AVX2", |b| {
+            let mut generator = unsafe { CollatzWeyl32Avx2::new([0; 8]) };
             b.iter(|| unsafe { generator.next() })
         });
         group.throughput(Throughput::Bytes(8));

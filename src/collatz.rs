@@ -286,6 +286,142 @@ pub mod avx2 {
         }
     }
 
+    /// Collatz-Weyl–Murmur3 hybrid, 8 lanes wide, specifically designed for
+    /// AVX2. This is **not** an original Collatz-Weyl generator: the Weyl
+    /// counters of the Collatz-Weyl construction feed a branchless Collatz
+    /// blend, whose output is finalized through a murmur3 fmix32 avalanche.
+    /// The 2-billion reset of `weyl1` is part of the reference design.
+    ///
+    /// # Warning
+    ///
+    /// DO NOT USE FOR CRYPTOGRAPHIC OPERATIONS. ONLY FOR LOW QUALITY
+    /// REQUIREMENTS.
+    ///
+    /// # Statistical status
+    ///
+    /// Unproven / known imperfect. PractRand 0.96, `RNG_test stdin -tlmax 1TB
+    /// -multithreaded`, 8 per-lane seeds
+    /// `0xff0fe274 0xcf83e565 0x32e6148c 0x0e0b2398 0xe70afd09 0x11048b41
+    /// 0xe4850aa1 0xf8d63416`:
+    ///
+    /// * Without the avalanche finalizer, BCFN(2+0..14) all failed with
+    ///   p = 0 at 512 MiB: the raw Weyl structure leaked straight through the
+    ///   Collatz blend into the output.
+    /// * With the finalizer, at 512 MiB: 212 tests clean, but
+    ///   `FPF/16:all` (R = +16.2, p = 1.0e-14) fails,
+    ///   `FPF/16:(1,14-0)` is suspicious (p = 2.2e-8) and
+    ///   `BDayS2(4,24)[54]` fails badly (R = +40.5, p ~= 5.5e-189).
+    ///
+    /// Requires the `low-quality-rng` feature.
+    #[cfg(feature = "low-quality-rng")]
+    pub struct CollatzWeyl32Avx2 {
+        pub weyl1: __m256i,
+        pub weyl1_init: __m256i,
+        pub weyl2: __m256i,
+        pub weyl1_count: u32,
+    }
+
+    #[cfg(feature = "low-quality-rng")]
+    impl CollatzWeyl32Avx2 {
+        /// Creates a generator with one seed per lane. Lanes should be given
+        /// distinct seeds to produce unique streams.
+        ///
+        /// `weyl1` starts from (and on reset returns to) the staggered vector
+        /// `lane_index * 0x9E3779B9 + seed`, so the 8 lanes stay evenly spread
+        /// across the Weyl period; with all-zero seeds this reproduces the
+        /// reference `WEYL1_INIT` exactly. Like the scalar generators, the
+        /// state is warmed up for 48 rounds before the generator is returned.
+        ///
+        /// # Safety
+        /// The caller must ensure AVX2 is available on the runtime CPU,
+        /// e.g. via `is_x86_feature_detected!("avx2")`.
+        #[must_use]
+        #[inline]
+        #[target_feature(enable = "avx2")]
+        pub unsafe fn new(seeds: [u32; 8]) -> Self {
+            let seed_vec = _mm256_set_epi32(
+                seeds[7] as i32,
+                seeds[6] as i32,
+                seeds[5] as i32,
+                seeds[4] as i32,
+                seeds[3] as i32,
+                seeds[2] as i32,
+                seeds[1] as i32,
+                seeds[0] as i32,
+            );
+            let gamma = 0x9E37_79B9u32;
+            let weyl1_init = _mm256_add_epi32(
+                _mm256_set_epi32(
+                    7u32.wrapping_mul(gamma) as i32,
+                    6u32.wrapping_mul(gamma) as i32,
+                    5u32.wrapping_mul(gamma) as i32,
+                    4u32.wrapping_mul(gamma) as i32,
+                    3u32.wrapping_mul(gamma) as i32,
+                    2u32.wrapping_mul(gamma) as i32,
+                    gamma as i32,
+                    0,
+                ),
+                seed_vec,
+            );
+            let mut generator = Self {
+                weyl1: weyl1_init,
+                weyl1_init,
+                weyl2: seed_vec,
+                weyl1_count: 0,
+            };
+
+            for _ in 0..48 {
+                // warm up
+                generator.next();
+            }
+            generator
+        }
+
+        /// Generates 8 independent 32-bit random words in parallel.
+        #[inline]
+        #[target_feature(enable = "avx2")]
+        pub fn next(&mut self) -> __m256i {
+            let gamma1 = _mm256_set1_epi32(0x9E37_79B9u32 as i32);
+            let gamma2 = _mm256_set1_epi32(0x85EB_CA6Bu32 as i32);
+            let three = _mm256_set1_epi32(3);
+            let one = _mm256_set1_epi32(1);
+
+            // Advance the second Weyl counter.
+            self.weyl2 = _mm256_add_epi32(self.weyl2, gamma2);
+
+            // Scalar branch of the reference design: after 2 billion
+            // additions, weyl1 restarts from its staggered initial state
+            // instead of collapsing all lanes to zero.
+            if self.weyl1_count >= 2_000_000_000 {
+                self.weyl1 = self.weyl1_init;
+                self.weyl1_count = 0;
+            } else {
+                self.weyl1 = _mm256_add_epi32(self.weyl1, gamma1);
+                self.weyl1_count += 8;
+            }
+
+            // Interleave the two Weyl counters.
+            let state = _mm256_xor_si256(self.weyl1, self.weyl2);
+
+            // Branchless Collatz step: odd lanes -> 3 * state + 1,
+            // even lanes -> state >> 1.
+            let is_odd = _mm256_and_si256(state, one);
+            let mask = _mm256_sub_epi32(_mm256_setzero_si256(), is_odd);
+            let collatz_odd = _mm256_add_epi32(_mm256_mullo_epi32(state, three), one);
+            let collatz_even = _mm256_srli_epi32(state, 1);
+            let state = _mm256_blendv_epi8(collatz_even, collatz_odd, mask);
+
+            // Final avalanche (murmur3 fmix32): without this the raw Weyl
+            // structure of the state leaks straight into the output.
+            let mut out = state;
+            out = _mm256_xor_si256(out, _mm256_srli_epi32(out, 16));
+            out = _mm256_mullo_epi32(out, _mm256_set1_epi32(0x85EB_CA6Bu32 as i32));
+            out = _mm256_xor_si256(out, _mm256_srli_epi32(out, 13));
+            out = _mm256_mullo_epi32(out, _mm256_set1_epi32(0xC2B2_AE35u32 as i32));
+            _mm256_xor_si256(out, _mm256_srli_epi32(out, 16))
+        }
+    }
+
     /// Emulates 64-bit integer multiplication in AVX2
     #[inline]
     #[target_feature(enable = "avx2")]
