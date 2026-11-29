@@ -1,9 +1,9 @@
-use criterion::{criterion_group, criterion_main, Criterion, Throughput};
-use collatz_weyl::{CollatzWeyl128, CollatzWeyl128_64, CollatzWeyl64};
-#[cfg(target_arch = "x86_64")]
-use collatz_weyl::CollatzWeylAvx2;
 #[cfg(all(target_arch = "x86_64", feature = "low-quality-rng"))]
 use collatz_weyl::CollatzWeyl32Avx2;
+#[cfg(target_arch = "x86_64")]
+use collatz_weyl::CollatzWeylAvx2;
+use collatz_weyl::{CollatzWeyl64, CollatzWeyl128, CollatzWeyl128_64};
+use criterion::{Criterion, Throughput, criterion_group, criterion_main};
 
 fn bench_rng(c: &mut Criterion) {
     let mut group = c.benchmark_group("collatz_weyl");

@@ -1,9 +1,9 @@
 pub mod collatz;
 
-use std::arch::x86_64::{_rdseed32_step, _rdseed64_step};
 use collatz::*;
 #[cfg(feature = "low-quality-rng")]
 use collatz_weyl::CollatzWeyl32Avx2;
+use std::arch::x86_64::{_rdseed32_step, _rdseed64_step};
 
 fn main() {
     let mut seed = 0;

@@ -10,8 +10,8 @@
 //! prefix). `count` is optional and defaults to 10. Each generated value is
 //! printed on its own line.
 
-use std::io::Write;
 use collatz_weyl::CollatzWeyl128;
+use std::io::Write;
 use std::process::ExitCode;
 
 const PROG: &str = "collatz_weyl_128";
@@ -47,7 +47,6 @@ fn main() -> ExitCode {
         eprintln!("seed must be odd, got {seed}");
         return ExitCode::FAILURE;
     }
-
 
     let mut rng = CollatzWeyl128::new(seed);
     let mut out = std::io::stdout().lock();

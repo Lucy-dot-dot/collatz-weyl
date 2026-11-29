@@ -64,11 +64,7 @@ fn avx2_lanes_match_scalar_for_1000_iterations() {
         // Lanes must be mutually unique streams
         for (i, &a) in seen.iter().enumerate() {
             for (j, &b) in seen.iter().enumerate().skip(i + 1) {
-                assert_ne!(
-                    a, b,
-                    "lanes {} and {} produced identical sequences",
-                    i, j
-                );
+                assert_ne!(a, b, "lanes {} and {} produced identical sequences", i, j);
             }
         }
     }

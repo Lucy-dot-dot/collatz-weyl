@@ -10,8 +10,8 @@
 //! prefix). `count` is optional and defaults to 10. Each generated value is
 //! printed on its own line.
 
-use std::io::Write;
 use collatz_weyl::CollatzWeyl128_64;
+use std::io::Write;
 use std::process::ExitCode;
 
 const PROG: &str = "collatz_weyl_128_64";
