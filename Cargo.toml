@@ -21,3 +21,8 @@ harness = false
 name = "collatz_weyl_32_avx2"
 path = "src/bin/collatz_weyl_32_avx2.rs"
 required-features = ["low-quality-rng"]
+
+[[bin]]
+name = "collatz_weyl_32_sse2"
+path = "src/bin/collatz_weyl_32_sse2.rs"
+required-features = ["low-quality-rng"]

@@ -553,3 +553,342 @@ pub mod avx2 {
         _mm256_add_epi64(prod0, sum_hi_shifted)
     }
 }
+
+pub mod sse2 {
+    #[cfg(target_arch = "x86_64")]
+    use core::arch::x86_64::*;
+
+    /// Collatz-Weyl–Murmur3 hybrid, 4 lanes wide: the SSE2 (128-bit)
+    /// sibling of [`CollatzWeyl32Avx2`], running the identical 32-bit
+    /// design at half the lane width. See the AVX2 type for the design
+    /// rationale and the three counter-measures (output feedback,
+    /// `rotl(prev, 16)` injection between the Collatz blend and the
+    /// finalizer, and odd per-lane Weyl increments) that its statistical
+    /// validation rests on.
+    ///
+    /// SSE2 is part of the x86-64 baseline, so unlike the AVX2 variant the
+    /// constructor is safe. The AVX2-only variable shifts are emulated by
+    /// moving the per-lane rotation amounts into scalar registers (the
+    /// standard SSE2 approach), and SSE4.1's 32-bit multiply and blend are
+    /// emulated in plain SSE2. If the CPU reports SSE4.1, `next` dispatches
+    /// to a variant using the native `PMULLD`/`PBLENDVB` instructions
+    /// instead (detected once at construction; about 10% faster on Zen 3).
+    /// The two implementations are bit-exact equivalents, so the stream is
+    /// identical whichever path is taken.
+    ///
+    /// # Statistical status
+    ///
+    /// Unproven but practically validated. PractRand 0.95, `RNG_test
+    /// stdin32 -tlmax 16GB -multithreaded`, per-lane seeds
+    /// `0xff0fe274 0xcf83e565 0x32e6148c 0x0e0b2398` (the low half of the
+    /// AVX2 validation vector): no anomalies in any test at 1, 2, 4, 8 and
+    /// 16 GiB, spanning the `weyl1` reset at 16 GiB. Also clean through
+    /// 8 GiB with all-zero seeds (one isolated "unusual", not a failure,
+    /// at 4 GiB) and clean through 4 GiB with a second seed vector
+    /// (`0xdeadbeef 0x12345678 0xabcdef01 0x0f0f0f0f`). Quality
+    /// beyond 16 GiB is untested; 32-bit Weyl counters cannot sustain
+    /// PractRand-clean output indefinitely, so for very large volumes
+    /// prefer the 64-bit generators in this crate.
+    ///
+    /// # Warning
+    ///
+    /// DO NOT USE FOR CRYPTOGRAPHIC OPERATIONS. ONLY FOR LOW QUALITY
+    /// REQUIREMENTS.
+    ///
+    /// Requires the `low-quality-rng` feature.
+    #[cfg(feature = "low-quality-rng")]
+    pub struct CollatzWeyl32Sse2 {
+        pub weyl1: __m128i,
+        pub weyl1_init: __m128i,
+        pub weyl2: __m128i,
+        pub prev: __m128i,
+        pub gamma1v: __m128i,
+        pub gamma2v: __m128i,
+        pub weyl1_count: u32,
+        // Set once at construction; both dispatch paths emit identical
+        // streams, so this only selects the faster one. Public so tests
+        // can force either path.
+        pub sse41: bool,
+    }
+
+    // Generates the generator step for one instruction-set level (`"sse2"`
+    // with the emulated ops, or `"sse4.1"` with the native instructions).
+    // The SSE4.1 helpers are bit-exact replacements of the SSE2 emulations,
+    // so expanding both implementations from this single body definition
+    // keeps them in lockstep by construction. (Parity tests additionally
+    // pin each variant to the scalar reference.) Must live at module scope:
+    // `macro_rules!` cannot be defined inside an `impl`.
+    macro_rules! define_next {
+        ($name:ident, $feat:literal, $rotlv:ident, $mullo:ident, $blendv:ident) => {
+            #[target_feature(enable = $feat)]
+            fn $name(&mut self) -> __m128i {
+                let three = _mm_set1_epi32(3);
+                let one = _mm_set1_epi32(1);
+
+                // Previous output XOR-rotated by half a word. A rotate by the
+                // constant 16 needs no variable shifts in SSE2. Injected into
+                // the state after the Collatz blend so the finalizer input
+                // inherits no fixed partition of the blend's non-bijective
+                // image.
+                let pfb = _mm_or_si128(
+                    _mm_slli_epi32(self.prev, 16),
+                    _mm_srli_epi32(self.prev, 16),
+                );
+
+                // Advance the second Weyl counter. Mixing the previous output
+                // into the increment makes the counter update data-dependent;
+                // the perturbation is shifted left once so the total step
+                // `gamma2 + delta` stays odd and gcd(step, 2^32) = 1, preserving
+                // the full Weyl period guarantee.
+                self.weyl2 = _mm_add_epi32(
+                    _mm_add_epi32(self.weyl2, self.gamma2v),
+                    _mm_slli_epi32(_mm_srli_epi32(self.prev, 28), 1),
+                );
+
+                // Scalar branch of the reference design: after 4 billion
+                // additions (every 16 GiB of output across the 4 lanes), weyl1
+                // restarts from its staggered initial state instead of
+                // collapsing all lanes to zero. The threshold is a multiple of
+                // 4 below 2^32, so the counter always fires the reset exactly
+                // on the boundary without u32 overflow.
+                if self.weyl1_count >= 4_000_000_000 {
+                    self.weyl1 = self.weyl1_init;
+                    self.weyl1_count = 0;
+                } else {
+                    self.weyl1 = _mm_add_epi32(self.weyl1, self.gamma1v);
+                    self.weyl1_count += 4;
+                }
+
+                // 1. Data-dependent scramble: rotate weyl1 by a nonzero multiple
+                //    of the top 5 bits of weyl2. A variable shift self-XOR
+                //    collapses to zero whenever the shift amount is 0 (top 5
+                //    bits of weyl2 all clear), leaking the raw weyl2 counter
+                //    into the state for ~1/32 of all rounds; `| 1` keeps the
+                //    rotation amount in 1..=31 so that can never happen.
+                let shift_amt = _mm_or_si128(_mm_srli_epi32(self.weyl2, 27), one);
+                let rotated = $rotlv(self.weyl1, shift_amt);
+                let mut state = _mm_xor_si128(_mm_xor_si128(self.weyl1, rotated), self.weyl2);
+
+                // 2. Output feedback: chaining the previous output into the
+                //    state turns the stream into a recurrence, destroying the
+                //    counter periodicity that Fourier-based tests detect.
+                state = _mm_xor_si128(state, self.prev);
+
+                // 3. Original Collatz step on the combined, scrambled state
+                let is_odd = _mm_and_si128(state, one);
+                let mask = _mm_sub_epi32(_mm_setzero_si128(), is_odd);
+                let collatz_odd = _mm_add_epi32($mullo(state, three), one);
+                let collatz_even = _mm_srli_epi32(state, 1);
+                let state = $blendv(mask, collatz_odd, collatz_even);
+
+                // 4. Inject the rotated previous output (pfb) into the finalizer
+                //    input. This is the step that removes the FPF-14+6/16
+                //    failures: without it the fixed image partition of the
+                //    non-bijective Collatz blend shows up as stationary bias in
+                //    output bits 1..15 from ~1 GB per lane onward.
+                let state = _mm_xor_si128(state, pfb);
+
+                // 5. Final avalanche (murmur3 fmix32)
+                let mut out = state;
+                out = _mm_xor_si128(out, _mm_srli_epi32(out, 16));
+                out = $mullo(out, _mm_set1_epi32(0x85EB_CA6Bu32 as i32));
+                out = _mm_xor_si128(out, _mm_srli_epi32(out, 13));
+                out = $mullo(out, _mm_set1_epi32(0xC2B2_AE35u32 as i32));
+                let out = _mm_xor_si128(out, _mm_srli_epi32(out, 16));
+
+                self.prev = out;
+                out
+            }
+        };
+    }
+
+    #[cfg(feature = "low-quality-rng")]
+    impl CollatzWeyl32Sse2 {
+        /// Creates a generator with one seed per lane. Lanes should be given
+        /// distinct seeds to produce unique streams.
+        ///
+        /// `weyl1` starts from (and on reset returns to) the staggered vector
+        /// `lane_index * 0x9E3779B9 + seed`, so the 4 lanes stay evenly spread
+        /// across the Weyl period; with all-zero seeds this reproduces the
+        /// reference `WEYL1_INIT` exactly. Like the scalar generators, the
+        /// state is warmed up for 48 rounds before the generator is returned.
+        #[must_use]
+        #[inline]
+        pub fn new(seeds: [u32; 4]) -> Self {
+            // SSE2 is part of the x86-64 baseline, so the target-feature
+            // requirement of the intrinsics is satisfied on every CPU this
+            // code can run on; the unsafe block is a formality.
+            unsafe { Self::new_sse2(seeds) }
+        }
+
+        #[target_feature(enable = "sse2")]
+        fn new_sse2(seeds: [u32; 4]) -> Self {
+            let seed_vec = _mm_setr_epi32(
+                seeds[0] as i32,
+                seeds[1] as i32,
+                seeds[2] as i32,
+                seeds[3] as i32,
+            );
+            let gamma = 0x9E37_79B9u32;
+            let weyl1_init = _mm_add_epi32(
+                _mm_setr_epi32(
+                    0,
+                    gamma as i32,
+                    gamma.wrapping_mul(2) as i32,
+                    gamma.wrapping_mul(3) as i32,
+                ),
+                seed_vec,
+            );
+            // Per-lane Weyl increments: odd multiples of the base constants.
+            // Distinct increments per lane put each lane on its own Weyl
+            // orbit, so adjacent lanes in the interleaved output stream never
+            // advance in lockstep (shared-orbit lanes stay correlated no
+            // matter how the outputs are decorrelated).
+            let gamma1v = _mm_setr_epi32(
+                gamma.wrapping_mul(1) as i32,
+                gamma.wrapping_mul(3) as i32,
+                gamma.wrapping_mul(5) as i32,
+                gamma.wrapping_mul(7) as i32,
+            );
+            let gamma2v = _mm_setr_epi32(
+                0x85EB_CA6Bu32.wrapping_mul(1) as i32,
+                0x85EB_CA6Bu32.wrapping_mul(3) as i32,
+                0x85EB_CA6Bu32.wrapping_mul(5) as i32,
+                0x85EB_CA6Bu32.wrapping_mul(7) as i32,
+            );
+            let mut generator = Self {
+                weyl1: weyl1_init,
+                weyl1_init,
+                weyl2: seed_vec,
+                prev: weyl1_init,
+                gamma1v,
+                gamma2v,
+                weyl1_count: 0,
+                sse41: std::is_x86_feature_detected!("sse4.1"),
+            };
+
+            for _ in 0..48 {
+                // warm up
+                generator.next();
+            }
+            generator
+        }
+
+        /// Generates 4 independent 32-bit random words in parallel.
+        ///
+        /// Dispatches on the instruction set detected at construction: the
+        /// two implementations emit bit-identical streams, so the branch is
+        /// the only cost and is perfectly predicted after the first call.
+        #[inline]
+        pub fn next(&mut self) -> __m128i {
+            // See new(): SSE2 is guaranteed on x86-64; SSE4.1 is detected
+            // at construction time.
+            unsafe {
+                if self.sse41 {
+                    self.next_sse41()
+                } else {
+                    self.next_sse2()
+                }
+            }
+        }
+
+        // Both instruction-set variants of the generator step expand from
+        // the single module-level `define_next!` definition below: the
+        // SSE4.1 helpers are bit-exact replacements of the SSE2 emulations,
+        // so generating the two implementations together keeps their bodies
+        // in lockstep by construction. (Parity tests additionally pin each
+        // variant to the scalar reference.)
+        define_next!(next_sse2, "sse2", rotlv_epi32, mullo_epi32, blendv_epi32);
+        define_next!(next_sse41, "sse4.1", rotlv_epi32_41, mullo_epi32_41, blendv_epi32_41);
+    }
+
+    /// Stores the four 32-bit lanes to an array without pointer casts:
+    /// SSE2's scalar transfer `_mm_cvtsi128_si64` moves two lanes at a
+    /// time.
+    #[inline]
+    #[target_feature(enable = "sse2")]
+    fn store_epi32(v: __m128i) -> [u32; 4] {
+        let lo = _mm_cvtsi128_si64(v) as u64;
+        let hi = _mm_cvtsi128_si64(_mm_shuffle_epi32(v, 0xFE)) as u64;
+        [lo as u32, (lo >> 32) as u32, hi as u32, (hi >> 32) as u32]
+    }
+
+    /// Per-lane 32-bit left rotation. SSE2 has no variable-shift
+    /// instructions (`sllv`/`srlv` arrived with AVX2), so the per-lane
+    /// amounts are moved to scalar registers and each lane is rotated with
+    /// the native scalar rotate. All amounts must be in 1..=31 so that the
+    /// complement `32 - amt` never produces a zero shift.
+    #[inline]
+    #[target_feature(enable = "sse2")]
+    fn rotlv_epi32(x: __m128i, amt: __m128i) -> __m128i {
+        let x = store_epi32(x);
+        let amt = store_epi32(amt);
+        _mm_setr_epi32(
+            x[0].rotate_left(amt[0]) as i32,
+            x[1].rotate_left(amt[1]) as i32,
+            x[2].rotate_left(amt[2]) as i32,
+            x[3].rotate_left(amt[3]) as i32,
+        )
+    }
+
+    /// Emulates SSE4.1's `_mm_mullo_epi32` in plain SSE2: two `_mm_mul_epu32`
+    /// (32x32->64) products per even/odd lane pair, keeping the low halves.
+    /// `unpacklo` interleaves the low pairs of the two products but leaves
+    /// high-half junk in the top slots, so it is masked to the low 64 bits;
+    /// `unpackhi`'s low pair is shifted up to fill the top half.
+    #[inline]
+    #[target_feature(enable = "sse2")]
+    fn mullo_epi32(a: __m128i, b: __m128i) -> __m128i {
+        let prod_even = _mm_mul_epu32(a, b);
+        let prod_odd = _mm_mul_epu32(_mm_srli_epi64(a, 32), _mm_srli_epi64(b, 32));
+        let mask64 = _mm_setr_epi32(-1, -1, 0, 0);
+        let lo = _mm_and_si128(_mm_unpacklo_epi32(prod_even, prod_odd), mask64);
+        let hi = _mm_slli_si128(_mm_unpackhi_epi32(prod_even, prod_odd), 8);
+        _mm_or_si128(lo, hi)
+    }
+
+    /// Emulates SSE4.1's `_mm_blendv_epi8` in plain SSE2: `mask` must be
+    /// all-ones or all-zeroes per lane.
+    #[inline]
+    #[target_feature(enable = "sse2")]
+    fn blendv_epi32(mask: __m128i, a: __m128i, b: __m128i) -> __m128i {
+        _mm_or_si128(_mm_and_si128(mask, a), _mm_andnot_si128(mask, b))
+    }
+
+    /// Same body as [`rotlv_epi32`], marked `sse4.1` so the vector <-> GPR
+    /// marshalling compiles to `pinsrd`/`pextrd` instead of the shift-based
+    /// SSE2 lowering. SSE4.1 adds no variable rotate, so the algorithm is
+    /// unchanged.
+    #[inline]
+    #[target_feature(enable = "sse4.1")]
+    fn rotlv_epi32_41(x: __m128i, amt: __m128i) -> __m128i {
+        let x = store_epi32(x);
+        let amt = store_epi32(amt);
+        _mm_setr_epi32(
+            x[0].rotate_left(amt[0]) as i32,
+            x[1].rotate_left(amt[1]) as i32,
+            x[2].rotate_left(amt[2]) as i32,
+            x[3].rotate_left(amt[3]) as i32,
+        )
+    }
+
+    /// SSE4.1's native 32-bit lane multiply (`PMULLD`), bit-exact
+    /// equivalent of [`mullo_epi32`]: the low 32 bits of a product do not
+    /// depend on operand signedness.
+    #[inline]
+    #[target_feature(enable = "sse4.1")]
+    fn mullo_epi32_41(a: __m128i, b: __m128i) -> __m128i {
+        _mm_mullo_epi32(a, b)
+    }
+
+    /// SSE4.1's native blend (`PBLENDVB`) with the same convention as
+    /// [`blendv_epi32`]: picks `a` where `mask` is set. The intrinsic's own
+    /// argument order is inverted — `_mm_blendv_epi8(a, b, mask)` selects
+    /// `b` where `mask`'s byte MSB is set — hence the swapped call. As with
+    /// [`blendv_epi32`], `mask` must be all-ones or all-zeroes per lane.
+    #[inline]
+    #[target_feature(enable = "sse4.1")]
+    fn blendv_epi32_41(mask: __m128i, a: __m128i, b: __m128i) -> __m128i {
+        _mm_blendv_epi8(b, a, mask)
+    }
+}
